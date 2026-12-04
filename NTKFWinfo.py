@@ -65,7 +65,7 @@
 # V7.8 - add support of Bootloader and RAW data as one of partitions (early supported as separate file only)
 # V7.9 - uncompress UBI<--SquashFS partitions data was added (only UBI<--UbiFS was implemented before)
 # V8.0 - Vueroid .dat files last byte checksum calc and fix is added
-# V8.1 - "fdt_select" partitions with Multi-DTB data initial parsing is added
+# V8.1 - "fdt_select" partitions with Multi-DTB data initial parsing is added. Uncompress each to separate dts (like with regular fdt(DTB) partition) is done now too.
 
 CURRENT_VERSION = '8.1'
 
@@ -1533,11 +1533,54 @@ def uncompress(in_offset, out_filename, size):
         os.system('rm -rf ' + '\"' + out_filename + '_tempfile' + '\"')
         return
 
+
+    # FDT Select (multi-dtb)
+    if struct.unpack('>I', FourCC)[0] == 0x50545046:
+        minor_version = struct.unpack('<H', fin.read(2))[0]
+        major_version = struct.unpack('<H', fin.read(2))[0]
+        DTBtable_offset = struct.unpack('<I', fin.read(4))[0]
+        DTB_count = struct.unpack('<I', fin.read(4))[0]
+        DTB_slotsize = struct.unpack('<I', fin.read(4))[0]
+        DTB_offset = struct.unpack('<I', fin.read(4))[0]
+        DTB_totalsize = struct.unpack('<I', fin.read(4))[0] # DTB_count * DTB_slotsize
+        DTB_crc32 = struct.unpack('<I', fin.read(4))[0]
+
+        # код для распаковки всех DTB
+        offsets=[]
+        sizes=[]
+        fin.seek(in_offset + DTBtable_offset, 0)
+        for i in range(DTB_count):
+            slot_offset, slot_size, slot_crc32, padding = struct.unpack("<4I", fin.read(16))
+            offsets.append(slot_offset)
+            sizes.append(slot_size)
+
+        # extract each DTB and convert it to DTS
+        for i in range(len(offsets)):
+            if offsets[i] == 0 or sizes[i] == 0:
+                continue
+
+            print('\rUncompress', i+1, 'DTB', end='')
+            if i+1 == len(offsets):
+                print('')
+
+            fin.seek(in_offset + offsets[i], 0)
+            data = fin.read(sizes[i])
+            fpartout = open(out_filename + '_tempfile', 'w+b')
+            fpartout.write(data)
+            fpartout.close()
+            # unpack current DTB(tempfile) to DTS with '_n' at the end of filename
+            os.system('dtc -qqq -I dtb -O dts ' + '\"' + out_filename + '_tempfile' + '\"' + ' -o ' + '\"' + out_filename + '_'+str(i+1) + '\"')
+            # delete tempfile
+            os.system('rm -rf ' + '\"' + out_filename + '_tempfile' + '\"')
+        return
+
+
     # BCL1
     if FourCC == b'BCL1':
         fin.close()
         BCL1_uncompress(in_offset, out_filename)
         return
+
 
     # UBI
     if FourCC == b'UBI#':
