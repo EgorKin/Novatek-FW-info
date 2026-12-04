@@ -65,8 +65,9 @@
 # V7.8 - add support of Bootloader and RAW data as one of partitions (early supported as separate file only)
 # V7.9 - uncompress UBI<--SquashFS partitions data was added (only UBI<--UbiFS was implemented before)
 # V8.0 - Vueroid .dat files last byte checksum calc and fix is added
+# V8.1 - "fdt_select" partitions with Multi-DTB data initial parsing is added
 
-CURRENT_VERSION = '8.0'
+CURRENT_VERSION = '8.1'
 
 import os, struct, sys, argparse, array
 from datetime import datetime, timezone
@@ -464,6 +465,8 @@ def compress_CKSM_UBI(part_nr, in2_file):
     # проверим что нашли
     if not os.path.exists(in2_file + d[1:-1]):
         print('\033[91mNo input valid folder in %s found, exit\033[0m' % in2_file)
+        # delete temp dir for info - ubireader require clear folder
+        subprocess.run('rm -rf ' + '\"' + in2_file + '/tempdir' + '\"', shell=True)
         exit(0)
 
     # d[2:-1] уберем ./ в начале и новую строку в конце имени папки
@@ -568,12 +571,12 @@ def compress_CKSM_SPARSE(part_nr, in2_file):
 
     # для SPARSE на вход должна подаваться папка партиции, а не файл
     if not os.path.exists(in2_file):
-        print('\033[91m%s folder does not found, exit\033[0m' % in2_file + '/mount')
+        print('\033[91m%s folder does not found, exit\033[0m' % (in2_file + '/mount'))
         exit(0)
 
     # для сборки SPARSE нужно знать размер tempfile.ext4
     if not os.path.isfile(in2_file + '/tempfile.ext4'):
-        print('\033[91m%s file does not found, exit\033[0m' % in2_file + '/tempfile.ext4')
+        print('\033[91m%s file does not found, exit\033[0m' % (in2_file + '/tempfile.ext4'))
         exit(0)
 
     # run compilation dir to SPARSE EXT4 cmd
@@ -614,59 +617,8 @@ def compress_CKSM_SquashFS(part_nr, in2_file):
         print('\033[91mNot CKSM partition, exit\033[0m')
         exit(0)
 
-    # skip CKSM header
-    fin.seek(part_startoffset[part_nr] + 0x40, 0)
+    compress_SquashFS(part_nr, in2_file, 0x40, 1) # with replace partition
 
-    FourCC = fin.read(4)
-    # SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
-    if struct.unpack('>I', FourCC)[0] != 0x73717368 and struct.unpack('>I', FourCC)[0] != 0x68737173:
-        print('\033[91mNot SquashFS into CKSM partition, exit\033[0m')
-        exit(0)
-
-    # для SquashFS на вход должна подаваться папка партиции, а не файл
-    if not os.path.exists(in2_file + '/mount'):
-        print('\033[91m%s folder does not found, exit\033[0m' % in2_file + '/mount')
-        exit(0)
-
-    # read SquashFS compression algo
-    fin.seek(4, 1)
-    modificationTime = struct.unpack('<I', fin.read(4))[0]
-    fin.seek(8, 1)
-    compressionID = struct.unpack('<H', fin.read(2))[0]
-    if compressionID == 1:
-        squashfs_comp_algo = 'gzip'
-    if compressionID == 2:
-        squashfs_comp_algo = 'lzma'
-    if compressionID == 3:
-        squashfs_comp_algo = 'lzo'
-    if compressionID == 4:
-        squashfs_comp_algo = 'xz'
-    if compressionID == 5:
-        squashfs_comp_algo = 'lz4'
-    if compressionID == 6:
-        squashfs_comp_algo = 'zstd'
-
-    if (compressionID < 1 or compressionID > 6):
-        print('\033[91m%s comp algo for squashfs is unknown, exit\033[0m' % compressionID)
-        exit(0)
-
-    # use mksquashfs to build a new partition from "/mount" folder to "tempfile" file
-    subprocess.run('sudo mksquashfs ' + '\"' + in2_file + '/mount' + '\"' + ' ' + '\"' + in2_file + '/tempfile' + '\"' + ' -comp ' + squashfs_comp_algo + ' -mkfs-time ' + str(modificationTime) + ' -quiet -no-progress', shell=True)
-
-    # hide output print
-    global is_silent
-    is_silent = 1
-
-    # replace partition
-    partition_replace(part_id[part_nr], 0x40, in2_file + '/tempfile')
-
-    # удалим всю директорию
-    # delete tempfile & tempSquashFSfiles
-    os.system('rm -rf ' + '\"' + in2_file + '\"')
-
-    # fix CRC
-    is_silent = -1
-    fixCRC(part_id[part_nr])
 
 
 # sub_part_offset - смещение от начала партиции part_nr (к примеру = 0x40 для CKSM<--BCL1 или = 0 для просто BCL1 партиции)
@@ -948,7 +900,7 @@ def compress_UBI(part_nr, in2_file, sub_part_offset=0):
     # replace partition
     partition_replace(part_id[part_nr], sub_part_offset, in2_file + '/tempdir/tempfile/img-' + d + '/img-' + d + '.ubi')
 
-    # delete temp dir for info
+    # delete tempdir but stay uncompressed folder for future editing
     subprocess.run('rm -rf ' + '\"' + in2_file + '/tempdir' + '\"', shell=True)
 
     # fix CRC
@@ -973,7 +925,7 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
 
     # для SquashFS на вход должна подаваться папка партиции, а не файл
     if not os.path.exists(in2_file + '/mount'):
-        print('\033[91m%s folder does not found, exit\033[0m' % in2_file + '/mount')
+        print('\033[91m%s folder does not found, exit\033[0m' % (in2_file + '/mount'))
         exit(0)
 
     # read original SquashFS partition params
@@ -1032,7 +984,7 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
 
     # удалим всю директорию
     # delete tempfile & /mount folder
-    os.system('rm -rf ' + '\"' + in2_file + '\"')
+    os.system('sudo rm -rf ' + '\"' + in2_file + '/tempfile' + '\"') # не будем удалять директорию /mount (чтобы продолжить ее редактирование) а удалим только tempfile
 
     # fix CRC
     is_silent = -1
@@ -1526,6 +1478,10 @@ def updateProgressBar(value):
 
 
 def uncompressDTB(in_file, out_filename = ''):
+    if not os.path.exists(in_file):
+        print('\033[91m%s input file does not found, exit\033[0m' % in_file)
+        return 0
+
     fin = open(in_file, 'rb')
     FourCC = fin.read(4)
     fin.close()
@@ -1542,6 +1498,10 @@ def uncompressDTB(in_file, out_filename = ''):
 
 
 def compressToDTB(in_file, out_filename = ''):
+    if not os.path.exists(in_file):
+        print('\033[91m%s input file does not found, exit\033[0m' % in_file)
+        return 0
+
     if out_filename == '':
         out_filename = os.path.splitext(in_file)[0] + '.dtb'
     #pack to DTB
@@ -1608,6 +1568,8 @@ def uncompress(in_offset, out_filename, size):
             # проверим что нашли
             if not os.path.exists(out_filename + '/tempdir/tempfile' + d[1:-1]):
                 print('\033[91mNo output valid temp folder in %s found, exit\033[0m' % out_filename)
+                # delete tempdir
+                os.system('sudo rm -rf ' + '\"' + out_filename + '/tempdir' + '\"')
                 exit(0)
             # d[2:-1] уберем ./ в начале и новую строку в конце имени файла в котором squashFS
             d = d[2:-1]
@@ -1617,7 +1579,7 @@ def uncompress(in_offset, out_filename, size):
             # unpack squashfs to folder '/mount'
             os.system('sudo unsquashfs -q -n -f -d ' + '\"' + out_filename + '/mount' + '\"' + ' ' + '\"' + out_filename + '/tempdir/tempfile/' + d + '\"')
             # delete tempdir
-            os.system('rm -rf ' + '\"' + out_filename + '/tempdir' + '\"')
+            os.system('sudo rm -rf ' + '\"' + out_filename + '/tempdir' + '\"')
 
 
         # UBIFS
@@ -2074,6 +2036,35 @@ def GetPartitionInfo(start_offset, part_size, partID, addinfo = 1):
                 fillIDPartNames(start_offset + startat)
 
             fin.close()
+        return temp_parttype, CRC
+
+
+    # FDT Select (multi-dtb)
+    if partfirst4bytes == 0x50545046:
+        minor_version = struct.unpack('<H', fin.read(2))[0]
+        major_version = struct.unpack('<H', fin.read(2))[0]
+        DTBtable_offset = struct.unpack('<I', fin.read(4))[0]
+        DTB_count = struct.unpack('<I', fin.read(4))[0]
+        DTB_slotsize = struct.unpack('<I', fin.read(4))[0]
+        DTB_offset = struct.unpack('<I', fin.read(4))[0]
+        DTB_totalsize = struct.unpack('<I', fin.read(4))[0] # DTB_count * DTB_slotsize
+        DTB_crc32 = struct.unpack('<I', fin.read(4))[0]
+
+        temp_parttype = '\033[93mMulti-DTB\033[0m'
+        #temp_parttype += ' v'+str(major_version)+'.'+str(minor_version)
+        temp_parttype += ' with ' + str(DTB_count) + ' device tree blobs'
+
+        # код для распаковки всех DTB - TODO: перенести в uncompress()
+        #fin.seek(start_offset + DTBtable_offset, 0)
+        #for i in range(DTB_count):
+            #offset, size, crc32, padding = struct.unpack("<4I", fin.read(16))
+
+        CRC = 0
+        if addinfo:
+            part_type.append(temp_parttype)
+            part_crc.append(0)
+            part_crcCalc.append(CRC)
+
         return temp_parttype, CRC
 
 
