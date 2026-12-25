@@ -66,8 +66,9 @@
 # V7.9 - uncompress UBI<--SquashFS partitions data was added (only UBI<--UbiFS was implemented before)
 # V8.0 - Vueroid .dat files last byte checksum calc and fix is added
 # V8.1 - "fdt_select" partitions with Multi-DTB data initial parsing is added. Uncompress each to separate dts (like with regular fdt(DTB) partition) is done now too.
+# V8.2 - Many more compression parameters for mksquashfs are now being retrieved and used for recompression
 
-CURRENT_VERSION = '8.1'
+CURRENT_VERSION = '8.2'
 
 import os, struct, sys, argparse, array
 from datetime import datetime, timezone
@@ -835,7 +836,7 @@ def compress_UBI(part_nr, in2_file, sub_part_offset=0):
     fin.seek(part_startoffset[part_nr] + sub_part_offset + 0x41000, 0)
     ubi_magic = struct.unpack('>I', fin.read(4))[0]
 
-    # if SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
+    # if SquashFS - Little endian (68 73 71 73 or "hsqs") or Big endian (73 71 73 68 or "sqsh")
     if ubi_magic == 0x73717368 or ubi_magic == 0x68737173:
         print('\033[91mUBI<--SquashFS compression is not supported yet, exit\033[0m')
         # соберем директорию /mount в squashFS-партицию в виде файла tempfile но не будем его вставлять через замену партиции т.к. надо еще упаковать в UBI
@@ -910,7 +911,7 @@ def compress_UBI(part_nr, in2_file, sub_part_offset=0):
 
 
 
-# sub_part_offset - смещение от начала партиции part_nr (к примеру = 0x40 для CKSM<--UBI# или = 0x41000 для просто UBI<--SquashFS партиции)
+# sub_part_offset - смещение от начала партиции part_nr (к примеру = 0x40 для CKSM<--UBI# или = 0x41000 для UBI<--SquashFS партиции)
 def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace=0):
     global in_file
 
@@ -919,8 +920,8 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
 
     FourCC = fin.read(4)
 
-    # SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
-    if struct.unpack('>I', FourCC)[0] != 0x73717368 and struct.unpack('>I', FourCC)[0] != 0x68737173:
+    # SquashFS - Little endian (68 73 71 73 or "hsqs") or Big endian (73 71 73 68 or "sqsh")
+    if FourCC != b'hsqs' and FourCC != b'sqsh':
         print('\033[91mNot SquashFS partition, exit\033[0m')
         exit(0)
 
@@ -930,30 +931,22 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
         exit(0)
 
     # read original SquashFS partition params
-    inode_count = struct.unpack('<I', fin.read(4))[0]
-    modificationTime = struct.unpack('<I', fin.read(4))[0]
-    block_size = struct.unpack('<I', fin.read(4))[0]
-    fragments_count = struct.unpack('<I', fin.read(4))[0]
-    compressionID = struct.unpack('<H', fin.read(2))[0]
-    if compressionID == 1:
-        squashfs_comp_algo = 'gzip'
-    if compressionID == 2:
-        squashfs_comp_algo = 'lzma'
-    if compressionID == 3:
-        squashfs_comp_algo = 'lzo'
-    if compressionID == 4:
-        squashfs_comp_algo = 'xz'
-    if compressionID == 5:
-        squashfs_comp_algo = 'lz4'
-    if compressionID == 6:
-        squashfs_comp_algo = 'zstd'
+    inode_count, modificationTime, block_size, fragments_count, compressionID, block_size_log, flags = struct.unpack('<IIIIHHH', fin.read(22))
 
-    if (compressionID < 1 or compressionID > 6):
+    comp_algos = {
+        1: 'gzip',
+        2: 'lzma',
+        3: 'lzo',
+        4: 'xz',
+        5: 'lz4',
+        6: 'zstd'
+    }
+    squashfs_comp_algo = comp_algos.get(compressionID)
+    if not squashfs_comp_algo:
         print('\033[91m%s comp algo for squashfs is unknown, exit\033[0m' % compressionID)
         exit(0)
 
-    block_size_log = struct.unpack('<H', fin.read(2))[0]
-    flags = struct.unpack('<H', fin.read(2))[0] # Считаем поле flags в 96-байтном заголовке (2 байта)
+    squashFS_flags = '' # флаги для mksquashfs
     '''
     -noI                    do not compress inode table
     -noId                   do not compress the uid/gid table (implied by -noI)
@@ -962,21 +955,88 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
     -noX                    do not compress extended attributes
     -no-compression         do not compress any of the data or metadata.  This is equivalent to specifying -noI -noD -noF and -noX
     '''
-    squashFS_flags = '' # флаги для mksquashfs
     if flags&0x0001 !=0: squashFS_flags += '-noI '
     if flags&0x0002 !=0: squashFS_flags += '-noD '
     if flags&0x0008 !=0: squashFS_flags += '-noF '
     if flags&0x0100 !=0: squashFS_flags += '-noX '
     if flags&0x0800 !=0: squashFS_flags += '-noId '
-    
-    # если установлены опции компрессора(бит 0x0400 = SQUASHFS_COMP_OPT) для lz4
-    if compressionID == 5 and (flags & 0x0400) != 0:
-        fin.seek(0x46, 1) # Сразу после 96-байтного суперблока от начала SquashFS (0x60 - 0x1A которые уже считали)
+
+    # если установлены опции компрессора(бит 0x0400 = SQUASHFS_COMP_OPT)
+    if (flags & 0x0400) != 0:
+        fin.seek(0x46, 1) # сразу после 96-байтного суперблока от начала SquashFS (0x60 - 0x1A которые уже считали)
         meta_header = struct.unpack('<H', fin.read(2))[0] # 2-байтный заголовок блока метаданных
-        lz4_version, lz4_flags = struct.unpack('<II', fin.read(8))
-        # бит 0x1 отвечает за режим HC (High Compression)
-        if (lz4_flags & 0x1) != 0:
-            squashFS_flags += '-Xhc ' # для lz4hc
+        opt_size = meta_header & 0x7FFF # размер структуры опций
+
+        # 1. GZIP
+        if compressionID == 1 and opt_size >= 8:
+            comp_level, window_size, strategy = struct.unpack('<IHH', fin.read(8))
+            if 1 <= comp_level <= 9:
+                squashFS_flags += f'-Xcompression-level {comp_level} '
+            if 8 <= window_size <= 15:
+                squashFS_flags += f'-Xwindow-size {window_size} '
+            if strategy != 0:
+                # пары бит:имя стратегии сжатия
+                gzip_strategies = {
+                    0x01: 'default',
+                    0x02: 'filtered',
+                    0x04: 'huffman_only',
+                    0x08: 'run_length_encoded',
+                    0x10: 'fixed'
+                }
+                active_strats = [name for bit, name in gzip_strategies.items() if strategy & bit]
+                if active_strats:
+                    squashFS_flags += f'-Xstrategy {",".join(active_strats)} '
+
+        # 3. LZO
+        elif compressionID == 3 and opt_size >= 8:
+            lzo_algo_id, comp_level = struct.unpack('<II', fin.read(8))
+            # пары бит:имя алгоритма сжатия
+            lzo_algos = {
+                0: 'lzo1x_1',
+                1: 'lzo1x_1_11',
+                2: 'lzo1x_1_12',
+                3: 'lzo1x_1_15',
+                4: 'lzo1x_999'
+            }
+            if lzo_algo_id in lzo_algos:
+                squashFS_flags += f'-Xalgorithm {lzo_algos[lzo_algo_id]} '
+                if lzo_algo_id == 4 and 1 <= comp_level <= 9: # уровень сжатия поддерживается только для lzo1x_999
+                    squashFS_flags += f'-Xcompression-level {comp_level} '
+
+        # 4. XZ
+        elif compressionID == 4 and opt_size >= 8:
+            dict_size, xz_flags = struct.unpack('<II', fin.read(8))
+            if dict_size > 0:
+                squashFS_flags += f'-Xdict-size {dict_size} '
+            if xz_flags != 0:
+                # пары бит:фильтр сжатия
+                bcj_filters = {
+                    0x01: 'x86',
+                    0x02: 'powerpc',
+                    0x04: 'ia64',
+                    0x08: 'arm',
+                    0x10: 'armthumb',
+                    0x20: 'sparc',
+                    0x40: 'arm64', # есть только в актуальных версиях mksquashfs
+                    0x80: 'riscv' # есть только в актуальных версиях mksquashfs
+                }
+                active_filters = [name for bit, name in bcj_filters.items() if xz_flags & bit]
+                if active_filters:
+                    squashFS_flags += f'-Xbcj {",".join(active_filters)} '
+
+        # 5. LZ4
+        elif compressionID == 5 and opt_size >= 8:
+            lz4_version, lz4_flags = struct.unpack('<II', fin.read(8))
+            # бит 0x1 отвечает за режим HC (High Compression)
+            if (lz4_flags & 0x1) != 0:
+                squashFS_flags += '-Xhc ' # для lz4hc
+
+        # 6. ZSTD
+        elif compressionID == 6 and opt_size >= 4:
+            comp_level = struct.unpack('<I', fin.read(4))[0]
+            if 1 <= comp_level <= 22:
+                squashFS_flags += f'-Xcompression-level {comp_level} '
+    
     
     if squashFS_flags != '': squashFS_flags = squashFS_flags[:-1] # remove last space
 
@@ -1604,7 +1664,7 @@ def uncompress(in_offset, out_filename, size):
         fin.seek(0x41000 - 4, 1)
         ubi_magic = struct.unpack('>I', fin.read(4))[0]
 
-        # SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
+        # SquashFS - Little endian (68 73 71 73 or "hsqs") or Big endian (73 71 73 68 or "sqsh")
         if ubi_magic == 0x73717368 or ubi_magic == 0x68737173:
             #extract UBI partition to tempfile
             fin.seek(in_offset, 0)
@@ -1680,8 +1740,8 @@ def uncompress(in_offset, out_filename, size):
         os.system('rm -rf ' + '\"' + out_filename + '/tempfile' + '\"')
         return
 
-    # SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
-    if struct.unpack('>I', FourCC)[0] == 0x73717368 or struct.unpack('>I', FourCC)[0] == 0x68737173:
+    # SquashFS - Little endian (68 73 71 73 or "hsqs") or Big endian (73 71 73 68 or "sqsh")
+    if FourCC == b'hsqs' or FourCC == b'sqsh':
         #create dir with similar name as for other parttition types
         os.system('rm -rf ' + '\"' + out_filename + '\"')
         os.system('mkdir ' + '\"' + out_filename + '\"')
@@ -2353,7 +2413,7 @@ def GetPartitionInfo(start_offset, part_size, partID, addinfo = 1):
         fin.seek(start_offset + uiDataOffset, 0)
         ubi_magic = struct.unpack('>I', fin.read(4))[0]
 
-        # SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
+        # SquashFS - Little endian (68 73 71 73 or "hsqs") or Big endian (73 71 73 68 or "sqsh")
         if ubi_magic == 0x73717368 or ubi_magic == 0x68737173:
             #temp_parttype += ' \033[93mSquashFS\033[0m'
             # смотрим что внутри так - больше данных получим о squashFS
@@ -2409,7 +2469,7 @@ def GetPartitionInfo(start_offset, part_size, partID, addinfo = 1):
             fin.seek(-4, 1) # seek back
 
 
-    # SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
+    # SquashFS - Little endian (68 73 71 73 or "hsqs") or Big endian (73 71 73 68 or "sqsh")
     if partfirst4bytes == 0x73717368 or partfirst4bytes == 0x68737173:
         temp_parttype = '\033[93mSquashFS'
 
