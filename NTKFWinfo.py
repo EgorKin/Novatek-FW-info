@@ -921,7 +921,11 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
     FourCC = fin.read(4)
 
     # SquashFS - Little endian (68 73 71 73 or "hsqs") or Big endian (73 71 73 68 or "sqsh")
-    if FourCC != b'hsqs' and FourCC != b'sqsh':
+    if FourCC == b'hsqs':
+        endian = '<'
+    elif FourCC == b'sqsh':
+        endian = '>'
+    else:
         print('\033[91mNot SquashFS partition, exit\033[0m')
         exit(0)
 
@@ -931,7 +935,7 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
         exit(0)
 
     # read original SquashFS partition params
-    inode_count, modificationTime, block_size, fragments_count, compressionID, block_size_log, flags = struct.unpack('<IIIIHHH', fin.read(22))
+    inode_count, modificationTime, block_size, fragments_count, compressionID, block_size_log, flags = struct.unpack(endian + 'IIIIHHH', fin.read(22))
 
     comp_algos = {
         1: 'gzip',
@@ -947,6 +951,9 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
         exit(0)
 
     squashFS_flags = '' # флаги для mksquashfs
+    if endian == '>':
+        squashFS_flags += '-be ' # сохраняем Big-Endian при пересборке но в новых версиях squashfs-tools >= 4.5 поддержка создания -be образов была удалена из mksquashfs, поэтому для таких прошивок обычно используют mksquashfs версии 4.3 или 4.4
+
     '''
     -noI                    do not compress inode table
     -noId                   do not compress the uid/gid table (implied by -noI)
@@ -964,12 +971,12 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
     # если установлены опции компрессора(бит 0x0400 = SQUASHFS_COMP_OPT)
     if (flags & 0x0400) != 0:
         fin.seek(0x46, 1) # сразу после 96-байтного суперблока от начала SquashFS (0x60 - 0x1A которые уже считали)
-        meta_header = struct.unpack('<H', fin.read(2))[0] # 2-байтный заголовок блока метаданных
+        meta_header = struct.unpack(endian + 'H', fin.read(2))[0] # 2-байтный заголовок блока метаданных
         opt_size = meta_header & 0x7FFF # размер структуры опций
 
         # 1. GZIP
         if compressionID == 1 and opt_size >= 8:
-            comp_level, window_size, strategy = struct.unpack('<IHH', fin.read(8))
+            comp_level, window_size, strategy = struct.unpack(endian + 'IHH', fin.read(8))
             if 1 <= comp_level <= 9:
                 squashFS_flags += f'-Xcompression-level {comp_level} '
             if 8 <= window_size <= 15:
@@ -989,7 +996,7 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
 
         # 3. LZO
         elif compressionID == 3 and opt_size >= 8:
-            lzo_algo_id, comp_level = struct.unpack('<II', fin.read(8))
+            lzo_algo_id, comp_level = struct.unpack(endian + 'II', fin.read(8))
             # пары бит:имя алгоритма сжатия
             lzo_algos = {
                 0: 'lzo1x_1',
@@ -1005,7 +1012,7 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
 
         # 4. XZ
         elif compressionID == 4 and opt_size >= 8:
-            dict_size, xz_flags = struct.unpack('<II', fin.read(8))
+            dict_size, xz_flags = struct.unpack(endian + 'II', fin.read(8))
             if dict_size > 0:
                 squashFS_flags += f'-Xdict-size {dict_size} '
             if xz_flags != 0:
@@ -1026,14 +1033,14 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
 
         # 5. LZ4
         elif compressionID == 5 and opt_size >= 8:
-            lz4_version, lz4_flags = struct.unpack('<II', fin.read(8))
+            lz4_version, lz4_flags = struct.unpack(endian + 'II', fin.read(8))
             # бит 0x1 отвечает за режим HC (High Compression)
             if (lz4_flags & 0x1) != 0:
                 squashFS_flags += '-Xhc ' # для lz4hc
 
         # 6. ZSTD
         elif compressionID == 6 and opt_size >= 4:
-            comp_level = struct.unpack('<I', fin.read(4))[0]
+            comp_level = struct.unpack(endian + 'I', fin.read(4))[0]
             if 1 <= comp_level <= 22:
                 squashFS_flags += f'-Xcompression-level {comp_level} '
     
@@ -1041,7 +1048,7 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
     if squashFS_flags != '': squashFS_flags = squashFS_flags[:-1] # remove last space
 
     # use mksquashfs to build a new squashfs partition from "/mount" folder to "tempfile" file
-    subprocess.run('sudo mksquashfs ' + '\"' + in2_file + '/mount' + '\"' + ' ' + '\"' + in2_file + '/tempfile' + '\"' + ' -comp ' + squashfs_comp_algo + ' -b ' + str(block_size) + ' ' + squashFS_flags + ' -mkfs-time ' + str(modificationTime) + ' -quiet -no-progress -noappend', shell=True)
+    subprocess.run(f'sudo mksquashfs "{in2_file}/mount" "{in2_file}/tempfile" -comp {squashfs_comp_algo} -b {block_size} {squashFS_flags} -mkfs-time {modificationTime} -quiet -no-progress -noappend', shell=True)
 
     # если не нужно заменять партицию (например в случае UBI<--squashFS)
     if is_partition_replace == 0: return
@@ -1094,7 +1101,7 @@ def compress(part_nr, in2_file):
             return
 
         # CKSM<--SquashFS image
-        if struct.unpack('>I', FourCC)[0] == 0x73717368 or struct.unpack('>I', FourCC)[0] == 0x68737173:
+        if FourCC == b'hsqs' or FourCC == b'sqsh':
             fin.close()
             compress_CKSM_SquashFS(part_nr, in2_file)
             return
