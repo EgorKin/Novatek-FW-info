@@ -831,18 +831,19 @@ def compress_UBI(part_nr, in2_file, sub_part_offset=0):
         print('\033[91mNot UBI# partition, exit\033[0m')
         exit(0)
 
-    # check that it is a UBIFS inside of UBI#
+    # check that it is a UBIFS or SquashFS inside of UBI#
     fin.seek(part_startoffset[part_nr] + sub_part_offset + 0x41000, 0)
     ubi_magic = struct.unpack('>I', fin.read(4))[0]
-    # SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
+
+    # if SquashFS - Little endian (73 71 73 68 or "sqsh") or Big endian (68 73 71 73 or "hsqs")
     if ubi_magic == 0x73717368 or ubi_magic == 0x68737173:
         print('\033[91mUBI<--SquashFS compression is not supported yet, exit\033[0m')
         # соберем директорию /mount в squashFS-партицию в виде файла tempfile но не будем его вставлять через замену партиции т.к. надо еще упаковать в UBI
         compress_SquashFS(part_nr, in2_file, 0x41000, 0)
-        
         exit(0)
 
-    # UBIFS
+
+    # if UBIFS
     if ubi_magic != 0x31181006:
         print('\033[91mUnknown type inside of UBI#, exit\033[0m')
         exit(0)
@@ -909,7 +910,7 @@ def compress_UBI(part_nr, in2_file, sub_part_offset=0):
 
 
 
-# sub_part_offset - смещение от начала партиции part_nr (к примеру = 0x40 для CKSM<--UBI# или = 0 для просто UBI# партиции)
+# sub_part_offset - смещение от начала партиции part_nr (к примеру = 0x40 для CKSM<--UBI# или = 0x41000 для просто UBI<--SquashFS партиции)
 def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace=0):
     global in_file
 
@@ -952,7 +953,7 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
         exit(0)
 
     block_size_log = struct.unpack('<H', fin.read(2))[0]
-    flags = struct.unpack('<H', fin.read(2))[0]
+    flags = struct.unpack('<H', fin.read(2))[0] # Считаем поле flags в 96-байтном заголовке (2 байта)
     '''
     -noI                    do not compress inode table
     -noId                   do not compress the uid/gid table (implied by -noI)
@@ -967,10 +968,20 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
     if flags&0x0008 !=0: squashFS_flags += '-noF '
     if flags&0x0100 !=0: squashFS_flags += '-noX '
     if flags&0x0800 !=0: squashFS_flags += '-noId '
+    
+    # если установлены опции компрессора(бит 0x0400 = SQUASHFS_COMP_OPT) для lz4
+    if compressionID == 5 and (flags & 0x0400) != 0:
+        fin.seek(0x46, 1) # Сразу после 96-байтного суперблока от начала SquashFS (0x60 - 0x1A которые уже считали)
+        meta_header = struct.unpack('<H', fin.read(2))[0] # 2-байтный заголовок блока метаданных
+        lz4_version, lz4_flags = struct.unpack('<II', fin.read(8))
+        # бит 0x1 отвечает за режим HC (High Compression)
+        if (lz4_flags & 0x1) != 0:
+            squashFS_flags += '-Xhc ' # для lz4hc
+    
     if squashFS_flags != '': squashFS_flags = squashFS_flags[:-1] # remove last space
 
     # use mksquashfs to build a new squashfs partition from "/mount" folder to "tempfile" file
-    subprocess.run('sudo mksquashfs ' + '\"' + in2_file + '/mount' + '\"' + ' ' + '\"' + in2_file + '/tempfile' + '\"' + ' -comp ' + squashfs_comp_algo + ' -b ' + str(block_size) + squashFS_flags + ' -mkfs-time ' + str(modificationTime) + ' -quiet -no-progress -noappend', shell=True)
+    subprocess.run('sudo mksquashfs ' + '\"' + in2_file + '/mount' + '\"' + ' ' + '\"' + in2_file + '/tempfile' + '\"' + ' -comp ' + squashfs_comp_algo + ' -b ' + str(block_size) + ' ' + squashFS_flags + ' -mkfs-time ' + str(modificationTime) + ' -quiet -no-progress -noappend', shell=True)
 
     # если не нужно заменять партицию (например в случае UBI<--squashFS)
     if is_partition_replace == 0: return
