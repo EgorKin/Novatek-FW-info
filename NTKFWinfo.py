@@ -66,7 +66,7 @@
 # V7.9 - uncompress UBI<--SquashFS partitions data was added (only UBI<--UbiFS was implemented before)
 # V8.0 - Vueroid .dat files last byte checksum calc and fix is added
 # V8.1 - "fdt_select" partitions with Multi-DTB data initial parsing is added. Uncompress each to separate dts (like with regular fdt(DTB) partition) is done now too.
-# V8.2 - Many more compression parameters for mksquashfs are now being retrieved and used for recompression
+# V8.2 - Many more compression parameters for mksquashfs are now being retrieved and used for recompression. UBI<--SquashFS now supported compression back. Unify fixCRC() code. Vueroid firmwares now can be modify as others (not tested on real devices yet).
 
 CURRENT_VERSION = '8.2'
 
@@ -98,7 +98,7 @@ dtbpart_name = []
 dtbpart_filename = []
 
 is_ARM64 = 0 # unknown by default, flag for apply favor_lzo compression algo in UBI rootfs partition
-is_Vueroid = 0 # у него CRC всего файла считается по своему
+FW_VUEROID = 0 # у него CRC всего файла считается по своему и своя таблица партиций в начале файла
 
 # defines from SDKs
 NVTPACK_CHKSUM_HDR_VERSION = 0x16040719
@@ -820,9 +820,160 @@ def compress_MODELEXT(part_nr, in2_file):
 
 
 
+'''
+Часть кода ниже - экспериментальная поддержка UBI<--SquashFS
+если точнее - код сам ищет параметры такого UBI и использует их для вызова ubinize при запаковке squashfs в UBI обратно
+так как ubireader_utils_info не работает с таким содержимым UBI а только с UBIFS
+'''
+UBI_EC_HDR_MAGIC = b"UBI#"
+UBI_VID_HDR_MAGIC = b"UBI!"
+UBI_LAYOUT_VOLUME_ID = 0x7FFFEFFF
+UBI_VTBL_RECORD_SIZE = 172
+
+
+def find_peb_size(f, file_size, startoffset):
+  """Определяет размер физического блока (PEB) по шагу заголовков UBI#."""
+  # Проверяем стандартные размеры блоков NAND (от 16 KiB до 4 MiB)
+  for power in range(14, 23):
+    step = 1 << power
+    if step >= file_size:
+      break
+    f.seek(step + startoffset)
+    if f.read(4) == UBI_EC_HDR_MAGIC:
+      return step
+
+  # Если в начале есть пустые блоки (0xFF), ищем любые два соседних блока UBI#
+  offsets = []
+  pos = startoffset
+  while pos < file_size and len(offsets) < 2:
+    f.seek(pos)
+    if f.read(4) == UBI_EC_HDR_MAGIC:
+      offsets.append(pos)
+    pos += 4096
+
+  if len(offsets) == 2:
+    return offsets[1] - offsets[0]
+
+  raise ValueError(
+      "Не удалось определить PEB Size (не найдено достаточно заголовков UBI#)."
+  )
+
+
+def parse_ubi_binary(startoffset):
+  file_size = os.path.getsize(in_file)
+  with open(in_file, "rb") as f:
+    peb_size = find_peb_size(f, file_size, startoffset)
+
+    # Ищем первый валидный EC Header
+    ec_offset = None
+    for pos in range(startoffset, file_size, peb_size):
+      f.seek(pos)
+      if f.read(4) == UBI_EC_HDR_MAGIC:
+        ec_offset = pos
+        break
+
+    if ec_offset is None:
+      raise ValueError("Заголовок UBI# не найден в файле.")
+
+    # Читаем EC Header (64 байта, Big-Endian)
+    # Формат: magic(4s), version(B), padding(3s), ec(Q), vid_hdr_offset(I), data_offset(I), image_seq(I)
+    f.seek(ec_offset)
+    ec_data = f.read(28)
+    magic, version, _, ec, vid_hdr_offset, data_offset, image_seq = (
+        struct.unpack(">4sB3sQIII", ec_data)
+    )
+
+    leb_size = peb_size - data_offset
+    # Минимальный размер страницы ввода-вывода (Min I/O) вычисляется по выравниванию заголовков
+    min_io_size = vid_hdr_offset if vid_hdr_offset >= 512 else data_offset
+    sub_page_size = vid_hdr_offset
+
+    # Ищем блоки служебного тома Layout Volume (vol_id == 0x7fffefff)
+    vtbl_data = None
+    for pos in range(startoffset, file_size, peb_size):
+      f.seek(pos)
+      if f.read(4) != UBI_EC_HDR_MAGIC:
+        continue
+
+      f.seek(pos + vid_hdr_offset)
+      vid_raw = f.read(36)
+      if len(vid_raw) < 36:
+        continue
+
+      # Формат VID Header: magic(4s), version(B), vol_type(B), copy_flag(B), compat(B),
+      # vol_id(I), lnum(I), padding(4s), data_size(I), used_ebs(I), data_pad(I), data_crc(I)
+      v_magic, _, _, _, _, vol_id, lnum, _, _, _, _, _ = struct.unpack(
+          ">4sBBBBII4sIIII", vid_raw
+      )
+
+      if v_magic == UBI_VID_HDR_MAGIC and vol_id == UBI_LAYOUT_VOLUME_ID:
+        f.seek(pos + data_offset)
+        vtbl_data = f.read(leb_size)
+        break
+
+    if not vtbl_data:
+      raise ValueError(
+          "Служебный том таблицы разделов (Layout Volume) не найден."
+      )
+
+    # Парсим записи таблицы томов (до 128 записей по 172 байта)
+    volumes = []
+    for i in range(128):
+      offset = i * UBI_VTBL_RECORD_SIZE
+      rec = vtbl_data[offset : offset + UBI_VTBL_RECORD_SIZE]
+      if len(rec) < UBI_VTBL_RECORD_SIZE:
+        break
+
+      # Формат ubi_vtbl_record:
+      # reserved_pebs(I), alignment(I), data_pad(I), vol_type(B), upd_marker(B),
+      # name_len(H), name(128s), flags(B), padding(23s), crc(I)
+      (
+          reserved_pebs,
+          alignment,
+          data_pad,
+          vol_type_num,
+          upd_marker,
+          name_len,
+          name_raw,
+          flags,
+          _,
+          crc,
+      ) = struct.unpack(">IIIBBH128sB23sI", rec)
+
+      # Пустая запись в таблице
+      if reserved_pebs == 0 or name_len == 0 or name_len > 127:
+        continue
+
+      vol_name = name_raw[:name_len].decode("utf-8", errors="replace")
+      vol_type = "static" if vol_type_num == 2 else "dynamic"
+      is_autoresize = bool(flags & 0x01)
+      vol_size = reserved_pebs * (leb_size - data_pad)
+
+      volumes.append({
+          "id": i,
+          "name": vol_name,
+          "type": vol_type,
+          "reserved_pebs": reserved_pebs,
+          "size": vol_size,
+          "autoresize": is_autoresize,
+          "alignment": alignment,
+      })
+
+    return {
+        "peb_size": peb_size,
+        "leb_size": leb_size,
+        "min_io_size": min_io_size,
+        "vid_hdr_offset": vid_hdr_offset,
+        "sub_page_size": sub_page_size,
+        "image_seq": image_seq,
+        "volumes": volumes,
+    }
+'''
+конец не самого нужного кода
+'''
 # sub_part_offset - смещение от начала партиции part_nr (к примеру = 0x40 для CKSM<--UBI# или = 0 для просто UBI# партиции)
 def compress_UBI(part_nr, in2_file, sub_part_offset=0):
-    global in_file, is_ARM64
+    global in_file, is_ARM64, is_silent
 
     fin = open(in_file, 'rb')
     fin.seek(part_startoffset[part_nr] + sub_part_offset, 0)
@@ -838,9 +989,81 @@ def compress_UBI(part_nr, in2_file, sub_part_offset=0):
 
     # if SquashFS - Little endian (68 73 71 73 or "hsqs") or Big endian (73 71 73 68 or "sqsh")
     if ubi_magic == 0x73717368 or ubi_magic == 0x68737173:
-        print('\033[91mUBI<--SquashFS compression is not supported yet, exit\033[0m')
         # соберем директорию /mount в squashFS-партицию в виде файла tempfile но не будем его вставлять через замену партиции т.к. надо еще упаковать в UBI
         compress_SquashFS(part_nr, in2_file, 0x41000, 0)
+        # дальше надо вызвать
+        '''
+        ubinize -o новый_ubi2.img -m 2048 -p 131072 -s 2048 -Q 0x5864f7aa ubinize.cfg
+        где:
+        -m — Min I/O Size
+        -p — PEB Size
+        -s — Sub-page Size (размер подстраницы, например, 512 или 2048, если нет — равен Min I/O Size)
+        -O — VID Header Offset (в байтах; если не задавать, вычислится автоматически, но лучше указать как в оригинале - не было у меня и я не задавал 2048, все ОК)
+        -Q - значение image_seq из оригинала по смещению 0x18. Иначе оно сгенерируется случайным образом и ниже ещё будет расхождение у 4 байт CRC по смещению 0x3C
+        
+        файл cfg:
+        [ubifs]
+        mode=ubi
+        image=tempfile  - это наш squashfs пережатый нами в compress_SquashFS()
+        vol_id=0
+        vol_type=dynamic
+        vol_name=rootfs
+        vol_alignment=1
+        vol_size=92946432
+        
+        где все параметры взять из вывода команды:
+        ubireader_display_info ./Vueroid_S1-4K_firmware_v1.61.dat-partitionID5
+        а значение vol_size расчитать:
+        vol_size = reserved_pebs * (leb_size - data_pad)
+        '''
+        try:
+            info = parse_ubi_binary(part_startoffset[part_nr] + sub_part_offset)
+        except Exception as e:
+            print(f"Ошибка разбора UBI: {e}")
+            exit(1)
+
+        # Генерируем ubinize.ini
+        ini_lines = []
+        for vol in info["volumes"]:
+            ini_lines.append(f"[{vol['name']}]")
+            ini_lines.append("mode=ubi")
+            ini_lines.append("image=tempfile")
+            ini_lines.append(f"vol_id={vol['id']}")
+            ini_lines.append(f"vol_type={vol['type']}")
+            ini_lines.append(f"vol_name={vol['name']}")
+            ini_lines.append(f"vol_alignment={vol['alignment']}")
+
+            if vol["type"] == "dynamic":
+                ini_lines.append(f"vol_size={vol['size']}")
+
+            if vol["autoresize"]:
+                ini_lines.append("vol_flags=autoresize")
+
+            ini_lines.append("")
+
+        with open(in2_file + "/ubinize.cfg", "w", encoding="utf-8") as f:
+            f.write("\n".join(ini_lines))
+
+        # запуск ubinize
+        out_name = 'tempfile.ubi'
+        subprocess.run(f'cd "{in2_file}" && ubinize -o "{out_name}" -p {info['peb_size']} -m {info['min_io_size']} -s {info['sub_page_size']} -O {info['vid_hdr_offset']} -Q {info['image_seq']} ubinize.cfg', shell=True)
+
+        # осталось заменить старую партицию UBI на файл "{in2_file}/tempfile.ubi"
+        # hide output print
+        is_silent = 1
+
+        # replace partition
+        partition_replace(part_id[part_nr], sub_part_offset, in2_file + '/tempfile.ubi')
+
+        # delete tempfile but stay uncompressed folder for future editing
+        subprocess.run('sudo rm ' + '\"' + in2_file + '/tempfile' + '\"', shell=True)
+        subprocess.run('rm ' + '\"' + in2_file + '/tempfile.ubi' + '\"', shell=True)
+        subprocess.run('rm ' + '\"' + in2_file + '/ubinize.cfg' + '\"', shell=True)
+
+        # fix CRC
+        is_silent = -1
+        fixCRC(part_id[part_nr])
+
         exit(0)
 
 
@@ -896,7 +1119,6 @@ def compress_UBI(part_nr, in2_file, sub_part_offset=0):
     subprocess.run('(cd ' + '\"' + in2_file + '/tempdir/tempfile/img-' + d + '\"' + ' && sudo ./create_ubi_img-' + d + '.sh ../../../' + d + '/*)', shell=True)
 
     # hide output print
-    global is_silent
     is_silent = 1
 
     # replace partition
@@ -1050,7 +1272,7 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
     # use mksquashfs to build a new squashfs partition from "/mount" folder to "tempfile" file
     subprocess.run(f'sudo mksquashfs "{in2_file}/mount" "{in2_file}/tempfile" -comp {squashfs_comp_algo} -b {block_size} {squashFS_flags} -mkfs-time {modificationTime} -quiet -no-progress -noappend', shell=True)
 
-    # если не нужно заменять партицию (например в случае UBI<--squashFS)
+    # если не нужно заменять партицию (например в случае UBI<--squashFS) то tempfile сохраняем для упаковки в UBI
     if is_partition_replace == 0: return
 
     # hide output print
@@ -1060,8 +1282,8 @@ def compress_SquashFS(part_nr, in2_file, sub_part_offset=0, is_partition_replace
     # replace partition
     partition_replace(part_id[part_nr], sub_part_offset, in2_file + '/tempfile')
 
-    # удалим всю директорию
-    # delete tempfile & /mount folder
+    # удалим temp файлы/директорию
+    # delete tempfile
     os.system('sudo rm -rf ' + '\"' + in2_file + '/tempfile' + '\"') # не будем удалять директорию /mount (чтобы продолжить ее редактирование) а удалим только tempfile
 
     # fix CRC
@@ -1724,8 +1946,8 @@ def uncompress(in_offset, out_filename, size):
     # SPARSE EXT4
     if struct.unpack('>I', FourCC)[0] == 0x3AFF26ED:
         #create dir with similar name as for other parttition types
-        subprocess.run('umount -q -d -f ' + '\"' + out_filename + '/mount' + '\"', shell=True)
-        os.system('rm -rf ' + '\"' + out_filename + '\"')
+        subprocess.run('sudo umount -q -d -f ' + '\"' + out_filename + '/mount' + '\"', shell=True)
+        os.system('sudo rm -rf ' + '\"' + out_filename + '\"')
         os.system('mkdir ' + '\"' + out_filename + '\"')
         os.system('mkdir ' + '\"' + out_filename + '/mount' + '\"') # subdir for mounting ext4
 
@@ -1740,8 +1962,8 @@ def uncompress(in_offset, out_filename, size):
         # convert SPARSE to ext4
         subprocess.run('simg2img ' + '\"' + out_filename + '/tempfile' + '\"' + ' ' + '\"' + out_filename + '/tempfile.ext4' + '\"', shell=True)
 
-        # mount ext4 to folder
-        os.system('mount ' + '\"' + out_filename + '/tempfile.ext4' + '\"' + ' ' + '\"' + out_filename + '/mount' + '\"')
+        # mount ext4 to folder (sudo need because ext4 mount via loop device)
+        os.system('sudo mount ' + '\"' + out_filename + '/tempfile.ext4' + '\"' + ' ' + '\"' + out_filename + '/mount' + '\"')
 
         # удалим tempfile, tempfile.ext4 нам еще нужен будет для сборки обратно
         os.system('rm -rf ' + '\"' + out_filename + '/tempfile' + '\"')
@@ -2831,6 +3053,8 @@ def partition_replace(is_replace, is_replace_offset, is_replace_file):
         replacedata = freplace.read()
         freplace.close()
         
+        # если размер новой партиции совпал с размером старой партиции то просто заменяем байты
+        # сработает для любого типа FW - даже для ещё не прописанного в коде ниже (как Vueroid)
         if (len(replacedata) + is_replace_offset) == part_size[part_nr]:
             fin = open(in_file, 'r+b')
             fin.seek(part_startoffset[part_nr] + is_replace_offset, 0)
@@ -2838,6 +3062,7 @@ def partition_replace(is_replace, is_replace_offset, is_replace_file):
             fin.close()
         else:
             # размер партиции изменился - надо всё передвигать и обновлять заголовки
+
             # для современной версии прошивок
             if FW_HDR2 == 1:
                 fin = open(in_file, 'rb')
@@ -3054,22 +3279,93 @@ def partition_replace(is_replace, is_replace_offset, is_replace_file):
 
                     fin.close()
                     return
+            
+            # для прошивок собраных packbin (как у .dat файлов от Vueroid)
+            if FW_VUEROID == 1:
+                fin = open(in_file, 'rb')
+                # если заменяемая партиция не последняя то
+                if part_nr + 1 < partitions_count:
+                    fin.seek(part_startoffset[part_nr + 1], 0)
+                    #print('enddata start at 0x%08X' % part_startoffset[part_nr + 1])
+                    enddata = fin.read() # считали все партиции после заменяемой партиции
+                fin.close()
+
+                # заменим данные в таблице партиций: [part_startoffset, part_size]
+                fin = open(in_file, 'r+b') # именно r+b для ЗАМЕНЫ данных
+                fin.seek(32 + (part_nr * 8), 0)
+                fin.seek(4, 1) # part_startoffset не поменяется
+                # высчитаем сколько нужно 00 для выравнивания новой партиции до кратности 4 байт
+                newalignsize = (4 - ((len(replacedata) + is_replace_offset)%4))
+                if newalignsize == 4:
+                    newalignsize = 0
+                newsize = len(replacedata) + is_replace_offset + newalignsize
+                # бывают прошивки где между part_startoffset+part_size и началом следующей партиции есть место (больше чем требуется для выравнивания по 4 байта), неиспользуемое но оно есть
+                # поэтому вычитаем не part_size[part_nr] + oldalignsize
+                # а (part_startoffset[part_nr + 1] - part_startoffset[part_nr]) - полный размер партиции = полезный размер + выравнивание до 4 байт + неиспользуемые данные 00 до след. партиции
+                if part_nr + 1 < partitions_count:
+                    sizediff = newsize - (part_startoffset[part_nr + 1] - part_startoffset[part_nr]) # разница в размерах - может быть отрицательной
+                else:
+                    sizediff = newsize - part_size[part_nr] # для последней партиции если только брать её размер
+
+                #print('new alignsize %d' % newalignsize)
+                #print('newsize %d' % newsize)
+                #print('sizediff %d' % sizediff)
+                #print('write newsize to 0x%08X' % (32 + (part_nr * 8) + 4))
+                fin.write(struct.pack('<I', newsize - newalignsize)) # заменим part_size новым без учёта выравнивания до 4 байт
+                part_size[part_nr] = newsize - newalignsize # корректируем данные в нашей переменной
+
+                # пересчитаем part_startoffset для партиций идущих следом за заменяемой
+                a = part_nr + 1
+                while(a < partitions_count):
+                    fin.write(struct.pack('<I', part_startoffset[a] + sizediff))
+                    part_startoffset[a] = part_startoffset[a] + sizediff # корректируем данные в нашей переменной
+                    fin.seek(4, 1) # part_size пропускаем у следующих партиций так как они не меняются по размеру, а только сдвигаются
+                    a += 1
+
+                # заменим партицию
+                #print('replace part at 0x%08X' % (part_startoffset[part_nr] + is_replace_offset))
+                fin.seek(part_startoffset[part_nr] + is_replace_offset, 0)
+                fin.write(replacedata)
+
+                # добавим сколько надо 00 для выравнивания до 4 байт адреса начала следующей партиции
+                for b in range(newalignsize):
+                    fin.write(struct.pack('B', 0))
+
+                # если заменяемая партиция не последняя то
+                if part_nr + 1 < partitions_count:
+                    # допишем оставшиеся партиции
+                    fin.write(enddata)
+                fin.truncate() # изменим размер файла
+                fin.close()
+
+                # TotalSize в FW_VUEROID заголовках нет
+
+                # если заменяем данные внутри CKSM-партиции то в её заголовке нужно исправить DataSize
+                # если меняется с самого начала то в файле уже должен быть правильный заголовок (CKSM можно заменить и на иной тип партиции)
+                if (part_type[part_nr][:13] == '\033[93mCKSM\033[0m' and is_replace_offset > 0):
+                    fin.seek(part_startoffset[part_nr] + 0x14, 0)
+                    fin.write(struct.pack('<I', newsize - 64)) # newsize - это с учетом CKSM заголовка(64 байта)
+
+                fin.close()
+                return
+
             else:
-                print('\033[91mError: Could not replace this partition.\033[0m')
+                print('\033[91mError: Could not replace partition.\033[0m')
                 exit(0)
     else:
         print('\033[91mCould not find partiton with ID %i\033[0m' % is_replace)
 
 
 
-def fixCRC(partID):
+def fixCRC(partID, is_fixallpartitions = 0):
     global partitions_count
     global total_file_size, orig_file_size
     global FW_BOOTLOADER
-    
+
+    # fix CRC for partitions
     for a in range(partitions_count):
-        if part_id[a] == partID:
-            # recalculate CRC of replaced partititon
+        if is_fixallpartitions == 1 or part_id[a] == partID:
+            # recalculate CRC of changed/replaced partititons
             text, calcCRC = GetPartitionInfo(part_startoffset[a], part_size[a], part_id[a], 0)
             
             if part_crc[a] != calcCRC:
@@ -3102,7 +3398,7 @@ def fixCRC(partID):
                     break
                 # fix CRC for BCL1
                 if part_type[a][:13] == '\033[93mBCL1\033[0m':
-                    # do not fix CRC for bootloader yet
+                    # no need to fix for bootloader BCL1 partition (here is always 00 00 CRC as I seen)
                     if FW_BOOTLOADER == 0:
                         fin = open(in_file, 'r+b')
                         fin.seek(part_startoffset[a] + 0x4, 0)
@@ -3111,9 +3407,18 @@ def fixCRC(partID):
                         if is_silent != 1:
                             print('Partition ID ' + str(part_id[a]) + ' - \033[94mCRC fixed\033[0m')
                         break
+                # fix CRC for Raw data partition
+                if part_type[a][:8] == 'Raw data':
+                    fin = open(in_file, 'r+b')
+                    fin.seek(part_startoffset[a] + 0x6E, 0)
+                    fin.write(struct.pack('<H', calcCRC))
+                    fin.close()
+                    if is_silent != 1:
+                        print('Partition ID ' + str(part_id[a]) + ' - \033[94mCRC fixed\033[0m')
+                    break
             else:
                 if is_silent != 1:
-                    print('Partition ID ' + str(part_id[a]) + ' - fix CRC not required')
+                    print('Partition ID ' + str(part_id[a]) + ' - fix CRC is not required')
 
     # fix CRC for whole file
     if FW_HDR2 == 1:
@@ -3174,7 +3479,25 @@ def fixCRC(partID):
                     fin.close()
                     if is_silent != 1:
                         print('Bootloader file ORIG_CRC:\033[93m0x%04X\033[0m CALC_CRC:\033[91m0x%04X\033[0m, \033[94mCRC fixed\033[0m' % (checksum_value, CRC_FW))
+            else:
+                if FW_VUEROID == 1:
+                    # Выведем новый размер файла прошивки т.к. он изменился
+                    if(total_file_size != orig_file_size):
+                        print('Firmware file size \033[94m{:,}\033[0m bytes'.format(total_file_size))
+                    else:
+                        print('Firmware file size \033[92m{:,}\033[0m bytes'.format(total_file_size))
 
+                    CRC_FW = MemCheck_CalcCheckSum8Bit(in_file)
+                    if checksum_value == CRC_FW:
+                        if is_silent != 1:
+                            print('Vueroid .dat file ORIG_CRC:\033[93m0x%02X\033[0m CALC_CRC:\033[92m0x%02X\033[0m' % (checksum_value, CRC_FW))
+                    else:
+                        fin = open(in_file, 'r+b')
+                        fin.seek(-1, 2) # 1 byte from end of file
+                        fin.write(struct.pack('B', CRC_FW))
+                        fin.close()
+                        if is_silent != 1:
+                            print('Vueroid .dat file ORIG_CRC:\033[93m0x%02X\033[0m CALC_CRC:\033[91m0x%02X\033[0m, \033[94mCRC fixed\033[0m' % (checksum_value, CRC_FW))
 
 
 def main():
@@ -3193,7 +3516,7 @@ def main():
     global NVTPACK_FW_HDR_AND_PARTITIONS_size
     global workdir
     global console_width, console_height
-    global is_Vueroid
+    global FW_VUEROID
 
 
     # for color output support in Windows
@@ -3219,6 +3542,7 @@ def main():
     FW_HDR = 0
     FW_HDR2 = 0
     FW_BOOTLOADER = 0
+    FW_VUEROID = 0
 
     # NVTPACK_FW_HDR2 GUID check
     if (fin.tell() + 16) < os.stat(in_file).st_size: # проверим не в конце ли мы файла уже, можем ли прочесть 16 байт
@@ -3550,7 +3874,7 @@ def main():
                     if struct.unpack('>I', fin.read(4))[0] == 0x02C02EC7 and struct.unpack('>I', fin.read(4))[0] == 0xAA55AA55 and\
                     fin.read(3) == b'\xAA\x55\xAA' and struct.unpack('>I', fin.read(4))[0] == 0x02C02EC7:
                         print('Input file detects as \033[93mVueroid FW\033[0m', end='')
-                        is_Vueroid = 1
+                        FW_VUEROID = 1
                         checksum_value = struct.unpack('B', fin.read(1))[0] # считали CRC всего файла - последний байт
 
                         fin.seek(0, 0)
@@ -3883,7 +4207,7 @@ def main():
                 in2_file = in_file + '-uncomp_partitionID' + str(part_id[part_nr])
 
             if is_silent != 1:
-                print('Compress \033[93m%s\033[0m to partition ID %i at 0x%08X' % (in2_file, part_id[part_nr], part_startoffset[part_nr]))
+                print('Compressing \033[93m%s\033[0m to partition ID %i at 0x%08X' % (in2_file, part_id[part_nr], part_startoffset[part_nr]))
 
             compress(part_nr, in2_file)
 
@@ -3895,96 +4219,9 @@ def main():
 
     # fix CRC values for partitions and whole firmware file
     if fixCRC_partID != -1:
-        # fix partitions CRC
-        for a in range(partitions_count):
-            if part_crc[a] != part_crcCalc[a]:
-                # fix CRC for uboot
-                if part_type[a] == 'uboot':
-                    fin = open(in_file, 'r+b')
-                    fin.seek(part_startoffset[a] + 0x36E, 0)
-                    fin.write(struct.pack('<H', part_crcCalc[a]))
-                    fin.close()
-                    part_type[a] += ', \033[94mCRC fixed\033[0m'
-                # fix CRC for MODELEXT
-                if part_type[a][:17] == '\033[93mMODELEXT\033[0m':
-                    fin = open(in_file, 'r+b')
-                    fin.seek(part_startoffset[a] + 0x36, 0)
-                    fin.write(struct.pack('<H', part_crcCalc[a]))
-                    fin.close()
-                    part_type[a] += ', \033[94mCRC fixed\033[0m'
-                # fix CRC for CKSM
-                if part_type[a][:13] == '\033[93mCKSM\033[0m':
-                    fin = open(in_file, 'r+b')
-                    fin.seek(part_startoffset[a] + 0xC, 0)
-                    fin.write(struct.pack('<I', part_crcCalc[a]))
-                    fin.close()
-                    part_type[a] += ', \033[94mCRC fixed\033[0m'
-                # fix CRC for BCL1
-                if part_type[a][:13] == '\033[93mBCL1\033[0m':
-                    # no need to fix for bootloader BCL1 partition (here is 00 00 CRC as I seen)
-                    if FW_BOOTLOADER == 0:
-                        fin = open(in_file, 'r+b')
-                        fin.seek(part_startoffset[a] + 0x4, 0)
-                        fin.write(struct.pack('<H', part_crcCalc[a]))
-                        fin.close()
-                        part_type[a] += ', \033[94mCRC fixed\033[0m'
-                # fix CRC for Raw data partition
-                if part_type[a][:8] == 'Raw data':
-                    fin = open(in_file, 'r+b')
-                    fin.seek(part_startoffset[a] + 0x6E, 0)
-                    fin.write(struct.pack('<H', part_crcCalc[a]))
-                    fin.close()
-                    part_type[a] += ', \033[94mCRC fixed\033[0m'
+        fixCRC(0, 1) # (fakeID, is_fixallpartitions = 1)
 
-
-        # fix CRC for whole file
-        if FW_HDR2 == 1:
-            CRC_FW = MemCheck_CalcCheckSum16Bit(in_file, 0, total_file_size, 0x24)
-            if checksum_value == CRC_FW:
-                print('Firmware file ORIG_CRC:\033[93m0x%04X\033[0m CALC_CRC:\033[92m0x%04X\033[0m' % (checksum_value, CRC_FW))
-            else:
-                fin = open(in_file, 'r+b')
-                fin.seek(0x24, 0) # for NVTPACK_FW_HDR2
-                fin.write(struct.pack('<I', CRC_FW))
-                fin.close()
-                print('Firmware file ORIG_CRC:\033[93m0x%04X\033[0m CALC_CRC:\033[91m0x%04X\033[0m, \033[94mCRC fixed\033[0m' % (checksum_value, CRC_FW))
-        else:
-            if FW_HDR == 1:
-                CRC_FW = MemCheck_CalcCheckSum16Bit(in_file, part_size[0], NVTPACK_FW_HDR_AND_PARTITIONS_size, 0x14)
-                if checksum_value == CRC_FW:
-                    print('NVTPACK_FW_HDR + Partitions table ORIG_CRC:\033[93m0x%04X\033[0m CALC_CRC:\033[92m0x%04X\033[0m' % (checksum_value, CRC_FW))
-                else:
-                    fin = open(in_file, 'r+b')
-                    fin.seek(part_size[0] + 0x14, 0) # for NVTPACK_FW_HDR
-                    fin.write(struct.pack('<I', CRC_FW))
-                    fin.close()
-                    print('NVTPACK_FW_HDR + Partitions table ORIG_CRC:\033[93m0x%04X\033[0m CALC_CRC:\033[91m0x%04X\033[0m, \033[94mCRC fixed\033[0m' % (checksum_value, CRC_FW))
-            else:
-                if FW_BOOTLOADER == 1:
-                    total_file_size = os.path.getsize(in_file)
-                    CRC_FW = MemCheck_CalcCheckSum16Bit(in_file, 0, total_file_size, 0x32)
-                    if checksum_value == CRC_FW:
-                        print('Bootloader file ORIG_CRC:\033[93m0x%04X\033[0m CALC_CRC:\033[92m0x%04X\033[0m' % (checksum_value, CRC_FW))
-                    else:
-                        fin = open(in_file, 'r+b')
-                        fin.seek(0x32, 0) # for bootloader only
-                        fin.write(struct.pack('<H', CRC_FW))
-                        fin.close()
-                        print('Bootloader file ORIG_CRC:\033[93m0x%04X\033[0m CALC_CRC:\033[91m0x%04X\033[0m, \033[94mCRC fixed\033[0m' % (checksum_value, CRC_FW))
-                else:
-                    if is_Vueroid == 1:
-                        CRC_FW = MemCheck_CalcCheckSum8Bit(in_file)
-                        if checksum_value == CRC_FW:
-                            print('Vueroid .dat file ORIG_CRC:\033[93m0x%04X\033[0m CALC_CRC:\033[92m0x%04X\033[0m' % (checksum_value, CRC_FW))
-                        else:
-                            fin = open(in_file, 'r+b')
-                            fin.seek(-1, 2)
-                            fin.write(struct.pack('B', CRC_FW))
-                            fin.close()
-                            print('Vueroid .dat file ORIG_CRC:\033[93m0x%02X\033[0m CALC_CRC:\033[91m0x%02X\033[0m, \033[94mCRC fixed\033[0m' % (checksum_value, CRC_FW))
     # exit не делаем чтобы показать информацию по партициям и где CRC были исправлены
-
-
     fin.close()
 
 
@@ -3998,7 +4235,7 @@ def main():
 
         # если что-то нашли в dtb то выводим расширенную информацию с именами партиций
         # у Vueroid после packbin в заголовке таблица партиций без id партиции - поэтому имена не сопоставить
-        if len(dtbpart_name) != 0 and is_Vueroid == 0:
+        if len(dtbpart_name) != 0 and FW_VUEROID == 0:
             print('|  ID   NAME            START_OFFSET  END_OFFSET         SIZE       ORIG_CRC   CALC_CRC              TYPE              ' + ' '*(console_width - 2 - 118) + '|')
         else:
             print('|  ID   START_OFFSET  END_OFFSET         SIZE       ORIG_CRC   CALC_CRC                        TYPE                    ' + ' '*(console_width - 2 - 118) + '|')
@@ -4013,7 +4250,7 @@ def main():
                 color = '91m' # red
             
             # если что-то нашли в dtb то выводим расширенную информацию с именами партиций
-            if len(dtbpart_name) != 0 and is_Vueroid == 0:
+            if len(dtbpart_name) != 0 and FW_VUEROID == 0:
                 # есть ли такой индекс в именах партиций
                 if len(dtbpart_name) > part_id[a]:
                     curr_partition_name = dtbpart_name[part_id[a]]
