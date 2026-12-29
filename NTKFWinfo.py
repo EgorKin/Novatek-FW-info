@@ -3423,6 +3423,7 @@ def fixCRC(partID, is_fixallpartitions = 0):
     # fix CRC for whole file
     if FW_HDR2 == 1:
         # Выведем новый размер файла прошивки т.к. он изменился
+        total_file_size = os.path.getsize(in_file)
         if(total_file_size != orig_file_size):
             print('Firmware file size \033[94m{:,}\033[0m bytes'.format(total_file_size))
         else:
@@ -3443,6 +3444,7 @@ def fixCRC(partID, is_fixallpartitions = 0):
     else:
         if FW_HDR == 1:
             # Выведем новый размер файла прошивки т.к. он изменился
+            total_file_size = os.path.getsize(in_file)
             if(total_file_size != orig_file_size):
                 print('Firmware file size \033[94m{:,}\033[0m bytes'.format(total_file_size))
             else:
@@ -3482,6 +3484,7 @@ def fixCRC(partID, is_fixallpartitions = 0):
             else:
                 if FW_VUEROID == 1:
                     # Выведем новый размер файла прошивки т.к. он изменился
+                    total_file_size = os.path.getsize(in_file)
                     if(total_file_size != orig_file_size):
                         print('Firmware file size \033[94m{:,}\033[0m bytes'.format(total_file_size))
                     else:
